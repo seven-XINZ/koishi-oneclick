@@ -20,14 +20,15 @@ jobs:
           sudo apt-get install -y -qq shellcheck
           shellcheck -S warning install.sh
 
-      - name: 干跑生成演示配置
+      - name: 干跑生成演示配置（root）
         run: |
-          bash install.sh --dry-run --demo --dir "$RUNNER_TEMP/koishi-ci"
+          sudo bash install.sh --dry-run --demo --dir /tmp/koishi-ci
+          sudo chmod -R a+rX /tmp/koishi-ci
 
       - name: 校验 koishi.yml 没有重复 key
         run: |
           python3 -m pip install --quiet pyyaml
-          python3 - "$RUNNER_TEMP/koishi-ci/koishi.yml" <<'PY'
+          python3 - "/tmp/koishi-ci/koishi.yml" <<'PY'
           import sys, yaml
 
           class UniqueLoader(yaml.SafeLoader):
@@ -55,7 +56,7 @@ jobs:
 
       - name: Compose 配置校验
         run: |
-          cd "$RUNNER_TEMP/koishi-ci"
+          cd /tmp/koishi-ci
           docker compose config > /dev/null
           echo "compose config OK"
 

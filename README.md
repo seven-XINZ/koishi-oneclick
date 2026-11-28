@@ -25,7 +25,29 @@
 
 支持 **Linux x86_64 / arm64、WSL2**，需要能访问外网。Windows 请先在 WSL2 里跑。
 
+### 第 0 步：进入 root
+
+脚本会装 Docker、写系统目录、启动容器，**必须用 root 运行**。普通用户直接运行会立即停止，并打印提权方法。
+
+Debian / Ubuntu：
+
+```bash
+sudo -i
+```
+
+RHEL / CentOS / Rocky / AlmaLinux：
+
+```bash
+sudo -i        # 或 su -
+```
+
+其它 Linux：用发行版对应的方式切换到 root。
+
+> 不建议只写 `sudo bash install.sh`。先 `sudo -i` 进入 root shell，后续 `docker`、安装目录和日志命令都在同一个会话里，少踩权限坑。
+
 ### 方式 A：一条命令（推荐）
+
+在 root shell 里执行：
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/seven-XINZ/koishi-oneclick/main/install.sh)"
@@ -41,16 +63,122 @@ cd koishi-oneclick
 bash install.sh
 ```
 
+### 运行后第一件事：输入安装目录
+
+脚本启动后会提示：
+
+```text
+第 1 步 / 输入安装目录
+当前是 root 用户。所有配置、数据、备份都会放在你输入的目录里。
+请输入安装目录（直接回车用默认） [/root/koishi]:
+```
+
+直接回车用默认 `/root/koishi`；也可以输入 `/opt/koishi`、`/srv/koishi` 等。脚本会创建目录，后续所有文件都落在这里。
+
 ### 先干跑看看会生成什么
 
 不装 Docker、不启动容器，只在临时目录生成配置：
 
 ```bash
 bash install.sh --dry-run --demo --dir /tmp/koishi-demo
-ls /tmp/koishi-demo
+ls -l /tmp/koishi-demo
 ```
 
-`--demo` 会填演示用的 Token 和密码，**只适合本地看结构，不要拿去上线**。
+`--demo` 会填演示用的 Token 和密码，**只适合本地看结构，不要拿去上线**。干跑同样要求 root。
+
+---
+
+## 完整使用教程（新手照着做）
+
+### 1. 准备服务器
+
+- Debian 12 / Ubuntu 22.04+ / Rocky 9 等主流 Linux，x86_64 或 arm64；
+- 至少 1C1G（想跑 NapCat/Chromium 建议 2C2G 起）；
+- 能访问 GitHub、Docker Hub、npm 镜像；
+- 云服务器安全组先放行 `22`，需要公网控制台再放行 `80/443`。
+
+### 2. 进入 root 并下载脚本
+
+```bash
+sudo -i
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/seven-XINZ/koishi-oneclick/main/install.sh)"
+```
+
+如果网络拉不到 raw 文件，用方式 B：
+
+```bash
+git clone https://github.com/seven-XINZ/koishi-oneclick.git
+cd koishi-oneclick
+bash install.sh
+```
+
+### 3. 按提示输入目录和端口
+
+- **安装目录**：回车用 `/root/koishi`，或输入自定义路径；
+- **控制台端口**：默认 `5140`，被占用会提示；
+- **时区**：默认 `Asia/Shanghai`。
+
+### 4. 选数据库
+
+- 第一次玩、单机小群：选 `SQLite`；
+- 多平台、多人长期使用：选 `PostgreSQL 容器`；
+- 已经有数据库：选外部 PostgreSQL/MySQL。
+
+### 5. 选可选容器
+
+按需勾选：
+
+- `PostgreSQL`：选了容器数据库时自动带上；
+- `Redis`：插件需要缓存时；
+- `NapCat`：要接 QQ 个人号/OneBot 时；
+- `Caddy`：要自动 HTTPS，或接飞书回调时。
+
+### 6. 选插件
+
+基础层（控制台、日志、插件市场、帮助、沙盒等）默认全装；再按分组选：
+
+- 群管：欢迎、验证、防复读、关键词回复、禁言、公告；
+- AI：ChatLuna、OpenAI/DeepSeek/豆包、人设、长期记忆；
+- 内容：B 站、RSS、GitHub、点歌、Pixiv、表情包、天气；
+- 游戏：象棋、猜数字、Wordle、谁是卧底、签到、经济；
+- 工具：Puppeteer、Canvas、cron、Markdown、翻译、TTS、监控。
+
+每个插件都会打印用途和“装完去哪里配”的提示。
+
+### 7. 填插件配置和平台凭证
+
+脚本会逐个询问关键参数。平台凭证不知道去哪拿，直接看 [平台接入说明](docs/PLATFORMS.md)；也可以先留空，装完在控制台补。
+
+### 8. 等自动装机 + 自动校验
+
+脚本会：
+
+1. 生成 `koishi.yml`、`docker-compose.yml`、`Dockerfile`、`package.json`、`.env`；
+2. `docker compose build --pull` 构建镜像；
+3. `docker compose up -d` 启动容器；
+4. 等控制台 HTTP 响应；
+5. **自动校验**：文件、每个已选插件的配置项、`package.json` 依赖、Compose 解析、各容器运行状态/健康检查、控制台 HTTP、平台凭证、数据库密码等；
+6. 打印访问地址和校验结果。
+
+看到下面这行就是全部通过：
+
+```text
+[ OK ] 自动校验全部通过：已选配的插件、容器和配置都正常。
+```
+
+如果有 `[失败]`，按提示修；有 `[注意]` 表示可选项没填或服务还在启动，不影响先跑起来。
+
+### 9. 打开控制台
+
+```text
+http://服务器IP:5140/
+```
+
+首次进入按页面提示初始化管理员。公网服务器建议用 Caddy 上 HTTPS，或只允许内网访问。
+
+### 10. 接平台并测试
+
+按 [平台接入说明](docs/PLATFORMS.md) 把机器人拉进群/频道，发 `help` 测试。QQ 的 NapCat 首次要扫码，按脚本最后打印的 SSH 隧道地址操作。
 
 ---
 
@@ -58,14 +186,14 @@ ls /tmp/koishi-demo
 
 脚本按顺序走 8 步，每一步都有中文说明：
 
-1. **环境检查**：检测 Linux/WSL2、CPU 架构、curl；没有 Docker 时自动调用官方脚本安装 Docker 和 Compose。
-2. **安装位置**：安装目录（默认 `~/koishi`）、控制台端口（默认 `5140`）、时区（默认 `Asia/Shanghai`）。端口被占用会提示。
+1. **root 检查**：非 root 立即停止，并打印 Debian/Ubuntu、RHEL 系、其它 Linux 的提权方式。
+2. **输入安装目录**：运行后提示输入目标目录，回车用默认；再确认端口、时区。
 3. **数据库**：SQLite（零容器，推荐先用）、PostgreSQL 容器、外部 PostgreSQL、外部 MySQL/MariaDB。
-4. **可选容器**：PostgreSQL、Redis、NapCat（QQ 协议端）、Caddy（自动 HTTPS）。脚本会自动处理 `depends_on` 和健康检查。
+4. **可选容器**：PostgreSQL、Redis、NapCat（QQ 协议端）、Caddy（自动 HTTPS）。脚本自动处理 `depends_on` 和健康检查。
 5. **插件包**：基础层默认全装；再按“群管 / AI / 内容 / 游戏 / 工具”分组勾选。每个插件都有用途注释。
-6. **逐插件配置**：选中的插件会逐个询问关键参数，并打印“装完去哪里操作”的提示。
+6. **逐插件配置**：选中的插件逐个询问关键参数，并打印“装完去哪里操作”的提示。
 7. **聊天平台**：QQ（NapCat/OneBot）、QQ 官方机器人、Telegram、Discord、KOOK、飞书/Lark、Satori，可多选。
-8. **自动装机**：生成 `koishi.yml`、`docker-compose.yml`、`Dockerfile`、`package.json`、`.env`、`Caddyfile`，执行 `docker compose up -d --build`，等待健康检查通过后打印访问地址。
+8. **自动装机 + 自动校验**：生成配置、构建镜像、启动容器、等待健康检查，再逐项校验已选配的插件/容器/凭证。
 
 装完后：
 
@@ -74,8 +202,6 @@ http://服务器IP:5140/        # Koishi 控制台
 ```
 
 首次进入按页面提示初始化管理员账号。
-
----
 
 ## 生成的目录
 
@@ -196,14 +322,26 @@ docker compose down
 
 ## 已验证范围
 
-本仓库在提交前做了这些静态验证：
+本仓库在提交前做了这些验证：
 
-- `bash -n install.sh` 语法检查通过；
-- `install.sh --dry-run --demo` 能生成完整项目，`koishi.yml` 可被 YAML 解析；
+- 普通用户运行会立即退出，并打印 `sudo -i` / `su -` 提权提示；
+- root 下 `bash -n install.sh` 语法检查通过；
+- ShellCheck warning 级检查通过；
+- `install.sh --dry-run --demo` 能生成完整项目，`koishi.yml` 可被 YAML 解析且没有重复 key；
 - `docker compose config`（Compose v5.8.1）校验通过，健康检查变量能正确展开；
-- 演示配置里的 39 个插件依赖可用 `npm install --package-lock-only` 解析。
+- 演示配置里的 39 个插件依赖可用 `npm install --package-lock-only` 解析；
+- CI 每次推送都会重复上面的检查。
 
 **没有在本机实际 `docker compose build/up`**（开发环境没有 Docker）。首次在真实服务器构建时，npm 原生模块、Chromium 下载可能受网络影响；遇到问题先看 [排障手册](docs/TROUBLESHOOTING.md)。
+
+### 这次顺手修掉的坑
+
+- 普通交互流程原本漏装基础层，导致没有控制台/插件市场；现在基础层默认全装。
+- `koishi.yml` 曾同时生成两个 `server` key；现在只保留一个，并带端口注释。
+- PostgreSQL 健康检查里的变量转义写错，容器会收到字面 `$`；已改成 Compose 能正确展开的写法。
+- `--no-auto-start` 之前只跳过等待、仍会构建；现在只生成配置，不 build/up。
+- `undercover-game` 的版本号修正为 registry 里真实存在的 `0.4.0`。
+- 新增安装后自动校验，失败会把退出码置为 1，方便脚本化调用。
 
 ---
 

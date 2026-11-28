@@ -15,17 +15,18 @@ docker compose logs --tail=100 napcat
 
 ## 安装阶段
 
-### `Permission denied` / 需要 sudo
+### 普通用户运行被拒绝
 
-脚本用 `sudo` 安装 Docker 和改系统目录。普通用户运行即可，脚本会在需要时自己提权。
-
-如果提示“非 root 且没有 sudo”，先装 sudo，或用 root 运行：
+脚本要求 root，非 root 会立即退出并打印提权方法。按提示进入 root：
 
 ```bash
-sudo bash install.sh
+sudo -i
+bash install.sh
 ```
 
-用 root 运行时安装目录默认是 `/root/koishi`。
+RHEL / CentOS 系也可以 `su -`。不建议只写 `sudo bash install.sh`，因为后面 `docker`、安装目录、日志命令容易混用用户环境。
+
+root 下安装目录默认是 `/root/koishi`，运行后仍会提示你输入目标目录。
 
 ### 没有 `/dev/tty`
 

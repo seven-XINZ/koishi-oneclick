@@ -16,6 +16,34 @@
 
 set -Eeuo pipefail
 
+# 安装器要以 root 运行：需要装 Docker、写系统目录、起容器。
+# help/version 不执行安装，允许普通用户查看。
+if [ "$(id -u)" -ne 0 ]; then
+  case "${1:-}" in
+    -h|--help|-V|--version) ;;
+    *)
+      cat >&2 <<'ROOTEOF'
+[失败] 本脚本必须用 root 运行，普通用户会立即停止。
+
+Debian / Ubuntu：
+  sudo -i
+  bash install.sh
+
+RHEL / CentOS / Rocky / AlmaLinux：
+  sudo -i        # 或 su -
+  bash install.sh
+
+其它 Linux：
+  切换到 root（su - 或发行版对应的提权方式）后运行。
+
+不要只用 sudo 执行单条命令，建议先 sudo -i 进入 root shell，
+这样安装目录、Docker 组和后续命令都在同一个 root 会话里。
+ROOTEOF
+      exit 1
+      ;;
+  esac
+fi
+
 APP_NAME="koishi-oneclick"
 APP_VERSION="1.0.0"
 REPO_URL="https://github.com/seven-XINZ/koishi-oneclick"
@@ -434,9 +462,13 @@ select_plugin_bundles() {
 # 选项
 # -----------------------------------------------------------------------------
 select_general() {
-  title "第 1 步 / 安装位置与端口"
-  INSTALL_DIR=$(ask "安装目录（所有配置、数据、备份都会放这里）" "$INSTALL_DIR")
+  title "第 1 步 / 输入安装目录"
+  msg "当前是 root 用户。所有配置、数据、备份都会放在你输入的目录里。"
+  INSTALL_DIR=$(ask "请输入安装目录（直接回车用默认）" "$INSTALL_DIR")
   INSTALL_DIR="${INSTALL_DIR/#\~/$HOME}"
+  if [ -z "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "/" ]; then
+    die "安装目录不能为空，也不能是根目录 /。请重新运行并输入一个子目录。"
+  fi
   case "$INSTALL_DIR" in
     /*) ;;
     *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
@@ -1367,6 +1399,175 @@ wait_http() {
   return 1
 }
 
+# -----------------------------------------------------------------------------
+# 安装后自动校验
+# -----------------------------------------------------------------------------
+VERIFY_FAIL=0
+VERIFY_WARN=0
+
+v_ok()   { printf '  [ OK ] %s\n' "$*"; }
+v_warn() { printf '  [注意] %s\n' "$*" >&2; VERIFY_WARN=$((VERIFY_WARN + 1)); }
+v_fail() { printf '  [失败] %s\n' "$*" >&2; VERIFY_FAIL=$((VERIFY_FAIL + 1)); }
+
+check_value() {
+  # check_value "名称" "值" "1=必填/0=可选"
+  local label="$1" value="$2" required="${3:-1}"
+  if [ -n "$value" ]; then
+    v_ok "$label 已填写"
+  elif [ "$required" -eq 1 ]; then
+    v_fail "$label 为空，相关功能不可用"
+  else
+    v_warn "$label 为空（可选）"
+  fi
+}
+
+verify_static() {
+  title "自动校验：配置完整性"
+  local f key cnt pkg
+  for f in koishi.yml docker-compose.yml Dockerfile package.json .env; do
+    if [ -s "$INSTALL_DIR/$f" ]; then
+      v_ok "文件 $f 存在"
+    else
+      v_fail "文件 $f 缺失或为空"
+    fi
+  done
+
+  if [ -f "$INSTALL_DIR/koishi.yml" ]; then
+    for key in "${!SEL_PLUGIN[@]}"; do
+      cnt=$(grep -cE "^  ${key}:" "$INSTALL_DIR/koishi.yml" 2>/dev/null || true)
+      if [ "$cnt" -eq 1 ]; then
+        v_ok "插件配置 $key"
+      else
+        v_fail "插件配置 $key 出现 ${cnt:-0} 次（应为 1 次）"
+      fi
+    done
+  fi
+
+  if [ -f "$INSTALL_DIR/package.json" ]; then
+    for key in "${!SEL_PLUGIN[@]}"; do
+      pkg="${PKG_OF[$key]:-}"
+      if grep -Fq "\"$pkg\"" "$INSTALL_DIR/package.json"; then
+        v_ok "依赖 $pkg"
+      else
+        v_fail "依赖 $pkg 未写入 package.json"
+      fi
+    done
+  fi
+
+  if "${COMPOSE[@]}" config >/dev/null 2>&1; then
+    v_ok "docker-compose.yml 可解析"
+  else
+    v_fail "docker-compose.yml 解析失败"
+  fi
+}
+
+verify_service() {
+  # verify_service "显示名" "容器名"
+  local label="$1" cname="$2" state health
+  if ! "${DOCKER[@]}" inspect "$cname" >/dev/null 2>&1; then
+    v_fail "$label 容器不存在（$cname）"
+    return 0
+  fi
+  state=$("${DOCKER[@]}" inspect -f '{{.State.Status}}' "$cname" 2>/dev/null || echo unknown)
+  health=$("${DOCKER[@]}" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo unknown)
+  if [ "$state" = "running" ]; then
+    v_ok "$label 容器运行中"
+  else
+    v_fail "$label 容器状态=$state（应为 running）"
+  fi
+  case "$health" in
+    healthy) v_ok "$label 健康检查通过" ;;
+    starting) v_warn "$label 健康检查还在启动中" ;;
+    unhealthy) v_fail "$label 健康检查失败" ;;
+    none) ;;
+    *) v_warn "$label 健康状态=$health" ;;
+  esac
+}
+
+verify_runtime() {
+  VERIFY_FAIL=0
+  VERIFY_WARN=0
+  verify_static
+
+  title "自动校验：容器运行状态"
+  verify_service "Koishi" "koishi"
+  if [ "$PG_CONTAINER" -eq 1 ]; then verify_service "PostgreSQL" "koishi-postgres"; fi
+  if [ "$REDIS_CONTAINER" -eq 1 ]; then verify_service "Redis" "koishi-redis"; fi
+  if [ "$NAPCAT" -eq 1 ]; then verify_service "NapCat" "koishi-napcat"; fi
+  if [ "$CADDY" -eq 1 ]; then verify_service "Caddy" "koishi-caddy"; fi
+
+  title "自动校验：控制台与配置值"
+  if curl -fsS "http://127.0.0.1:${KOISHI_PORT}/" >/dev/null 2>&1; then
+    v_ok "Koishi 控制台 HTTP 可访问"
+  else
+    v_fail "Koishi 控制台 HTTP 不可访问"
+  fi
+
+  check_value "Koishi 端口" "$KOISHI_PORT" 1
+  if [ "$DB_KIND" = "postgres" ]; then
+    check_value "PostgreSQL 主机" "$PG_HOST" 1
+    check_value "PostgreSQL 端口" "$PG_PORT" 1
+    check_value "PostgreSQL 库名" "$PG_DB" 1
+    check_value "PostgreSQL 用户" "$PG_USER" 1
+    if [ "$PG_CONTAINER" -eq 1 ]; then
+      check_value "PostgreSQL 密码" "$PG_PASSWORD" 1
+    else
+      check_value "PostgreSQL 密码" "$PG_PASSWORD" 0
+    fi
+  fi
+  if [ "$DB_KIND" = "mysql" ]; then
+    check_value "MySQL 主机" "$MYSQL_HOST" 1
+    check_value "MySQL 端口" "$MYSQL_PORT" 1
+    check_value "MySQL 库名" "$MYSQL_DB" 1
+    check_value "MySQL 用户" "$MYSQL_USER" 1
+    check_value "MySQL 密码" "$MYSQL_PASSWORD" 0
+  fi
+  if [ "$REDIS_CONTAINER" -eq 1 ]; then check_value "Redis 密码" "$REDIS_PASSWORD" 1; fi
+  if [ "$NAPCAT" -eq 1 ]; then check_value "NapCat WebUI Token" "$NAPCAT_WEBUI_TOKEN" 1; fi
+  if [ "$CADDY" -eq 1 ]; then
+    check_value "Caddy 域名" "$DOMAIN" 1
+    check_value "Caddy ACME 邮箱" "$ACME_EMAIL" 0
+  fi
+
+  if [ "$PLATFORM_ONEBOT" -eq 1 ]; then
+    check_value "OneBot selfId" "$ONEBOT_SELF_ID" 1
+    check_value "OneBot endpoint" "$ONEBOT_ENDPOINT" 1
+  fi
+  if [ "$PLATFORM_QQ" -eq 1 ]; then
+    check_value "QQ 官方 AppID" "$QQ_ID" 1
+    check_value "QQ 官方 AppSecret" "$QQ_KEY" 1
+    check_value "QQ 官方 Token" "$QQ_TOKEN" 1
+  fi
+  if [ "$PLATFORM_TELEGRAM" -eq 1 ]; then check_value "Telegram Token" "$TELEGRAM_TOKEN" 1; fi
+  if [ "$PLATFORM_DISCORD" -eq 1 ]; then check_value "Discord Token" "$DISCORD_TOKEN" 1; fi
+  if [ "$PLATFORM_KOOK" -eq 1 ]; then check_value "KOOK Token" "$KOOK_TOKEN" 1; fi
+  if [ "$PLATFORM_LARK" -eq 1 ]; then
+    check_value "飞书 App ID" "$LARK_APP_ID" 1
+    check_value "飞书 App Secret" "$LARK_APP_SECRET" 1
+    if [ -n "$LARK_SELF_URL" ]; then
+      v_ok "飞书公网回调地址已填写"
+    else
+      v_warn "飞书没有公网 HTTPS 地址，事件回调不可用"
+    fi
+  fi
+  if [ "$PLATFORM_SATORI" -eq 1 ]; then
+    check_value "Satori endpoint" "$SATORI_ENDPOINT" 1
+  fi
+  if [ -n "${SEL_PLUGIN[github]:-}" ]; then
+    check_value "GitHub Token" "$GITHUB_TOKEN" 0
+  fi
+
+  msg ""
+  if [ "$VERIFY_FAIL" -eq 0 ] && [ "$VERIFY_WARN" -eq 0 ]; then
+    ok "自动校验全部通过：已选配的插件、容器和配置都正常。"
+  elif [ "$VERIFY_FAIL" -eq 0 ]; then
+    warn "自动校验通过，但有 ${VERIFY_WARN} 条警告；按上面的提示补齐即可。"
+  else
+    warn "自动校验发现 ${VERIFY_FAIL} 项失败、${VERIFY_WARN} 条警告。"
+    warn "先按失败项修复，再看日志：cd \"$INSTALL_DIR\" && ${COMPOSE[*]} logs --tail=100"
+  fi
+}
+
 do_install() {
   cd "$INSTALL_DIR"
 
@@ -1400,6 +1601,7 @@ PY
   fi
 
   if [ "$AUTO_START" -eq 0 ]; then
+    verify_static
     ok "已生成配置；按 --no-auto-start 跳过构建和启动。"
     msg "手动装机：cd \"$INSTALL_DIR\" && ${COMPOSE[*]} up -d --build"
     return 0
@@ -1453,6 +1655,8 @@ PY
     fi
   fi
 
+  verify_runtime
+
   msg ""
   msg "${C_BOLD}常用命令${C_RESET}"
   msg "  cd \"$INSTALL_DIR\""
@@ -1473,10 +1677,11 @@ ${APP_NAME} v${APP_VERSION}
 从零安装 Koishi，交互式选平台、选插件、配参数、起可选容器，最后自动装机。
 
 用法：
+  sudo -i                 # 先进入 root shell
   bash install.sh [选项]
 
 选项：
-  --dir PATH         安装目录（默认 $DEFAULT_DIR）
+  --dir PATH         安装目录默认值（运行后仍会提示输入，回车使用它）
   --port NUM         控制台端口（默认 $DEFAULT_PORT）
   --domain DOMAIN    Caddy 使用的域名（会自动启用 Caddy）
   --email EMAIL      Let's Encrypt 通知邮箱
@@ -1489,7 +1694,7 @@ ${APP_NAME} v${APP_VERSION}
   -V, --version      显示版本
 
 示例：
-  # 正常安装（推荐）
+  # 正常安装（推荐，先 sudo -i）
   bash install.sh
 
   # 先看会生成什么，不实际装机
@@ -1608,6 +1813,9 @@ main() {
   write_project
   show_summary
   do_install
+  if [ "${VERIFY_FAIL:-0}" -gt 0 ]; then
+    exit 1
+  fi
 }
 
 main "$@"
