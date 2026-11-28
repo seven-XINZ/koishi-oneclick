@@ -1404,10 +1404,11 @@ wait_http() {
 # -----------------------------------------------------------------------------
 VERIFY_FAIL=0
 VERIFY_WARN=0
+VERIFY_FAIL_KEYS=()
 
 v_ok()   { printf '  [ OK ] %s\n' "$*"; }
 v_warn() { printf '  [注意] %s\n' "$*" >&2; VERIFY_WARN=$((VERIFY_WARN + 1)); }
-v_fail() { printf '  [失败] %s\n' "$*" >&2; VERIFY_FAIL=$((VERIFY_FAIL + 1)); }
+v_fail() { printf '  [失败] %s\n' "$*" >&2; VERIFY_FAIL=$((VERIFY_FAIL + 1)); VERIFY_FAIL_KEYS+=("$*"); }
 
 check_value() {
   # check_value "名称" "值" "1=必填/0=可选"
@@ -1487,6 +1488,7 @@ verify_service() {
 verify_runtime() {
   VERIFY_FAIL=0
   VERIFY_WARN=0
+  VERIFY_FAIL_KEYS=()
   verify_static
 
   title "自动校验：容器运行状态"
@@ -1566,6 +1568,88 @@ verify_runtime() {
     warn "自动校验发现 ${VERIFY_FAIL} 项失败、${VERIFY_WARN} 条警告。"
     warn "先按失败项修复，再看日志：cd \"$INSTALL_DIR\" && ${COMPOSE[*]} logs --tail=100"
   fi
+}
+
+# 失败项逐项重新配置：一次只改一项，改完重跑校验；多项就循环。
+repair_one() {
+  local item="$1" p changed=1
+  case "$item" in
+    "PostgreSQL 主机") PG_HOST=$(ask "PostgreSQL 主机" "$PG_HOST") ;;
+    "PostgreSQL 端口") PG_PORT=$(ask "PostgreSQL 端口" "$PG_PORT") ;;
+    "PostgreSQL 库名") PG_DB=$(ask "PostgreSQL 数据库名" "$PG_DB") ;;
+    "PostgreSQL 用户") PG_USER=$(ask "PostgreSQL 用户名" "$PG_USER") ;;
+    "PostgreSQL 密码") PG_PASSWORD=$(ask_secret "PostgreSQL 密码" "$(gen_secret)") ;;
+    "MySQL 主机") MYSQL_HOST=$(ask "MySQL 主机" "$MYSQL_HOST") ;;
+    "MySQL 端口") MYSQL_PORT=$(ask "MySQL 端口" "$MYSQL_PORT") ;;
+    "MySQL 库名") MYSQL_DB=$(ask "MySQL 数据库名" "$MYSQL_DB") ;;
+    "MySQL 用户") MYSQL_USER=$(ask "MySQL 用户名" "$MYSQL_USER") ;;
+    "MySQL 密码") MYSQL_PASSWORD=$(ask_secret "MySQL 密码" "$MYSQL_PASSWORD") ;;
+    "Redis 密码") REDIS_PASSWORD=$(ask_secret "Redis 密码" "$(gen_secret)") ;;
+    "NapCat WebUI Token") NAPCAT_WEBUI_TOKEN=$(ask_secret "NapCat WebUI Token" "$(gen_secret)") ;;
+    "Caddy 域名")
+      DOMAIN=$(strip_scheme "$(ask "Caddy 域名" "$DOMAIN")")
+      CADDY=1 ;;
+    "Caddy ACME 邮箱") ACME_EMAIL=$(ask "Caddy ACME 邮箱" "$ACME_EMAIL") ;;
+    "OneBot selfId") ONEBOT_SELF_ID=$(ask "机器人 QQ 号（selfId）" "$ONEBOT_SELF_ID") ;;
+    "OneBot endpoint") ONEBOT_ENDPOINT=$(ask "OneBot WebSocket 地址" "$ONEBOT_ENDPOINT") ;;
+    "QQ 官方 AppID") QQ_ID=$(ask "QQ 官方 AppID" "$QQ_ID") ;;
+    "QQ 官方 AppSecret") QQ_KEY=$(ask_secret "QQ 官方 AppSecret" "$QQ_KEY") ;;
+    "QQ 官方 Token") QQ_TOKEN=$(ask_secret "QQ 官方 Token" "$QQ_TOKEN") ;;
+    "Telegram Token") TELEGRAM_TOKEN=$(ask_secret "Telegram Bot Token" "$TELEGRAM_TOKEN") ;;
+    "Discord Token") DISCORD_TOKEN=$(ask_secret "Discord Bot Token" "$DISCORD_TOKEN") ;;
+    "KOOK Token") KOOK_TOKEN=$(ask_secret "KOOK Bot Token" "$KOOK_TOKEN") ;;
+    "飞书 App ID") LARK_APP_ID=$(ask "飞书 App ID" "$LARK_APP_ID") ;;
+    "飞书 App Secret") LARK_APP_SECRET=$(ask_secret "飞书 App Secret" "$LARK_APP_SECRET") ;;
+    "飞书没有公网 HTTPS 地址，事件回调不可用")
+      LARK_SELF_URL=$(ask "飞书公网 HTTPS 地址（如 https://bot.example.com）" "$LARK_SELF_URL") ;;
+    "Satori endpoint") SATORI_ENDPOINT=$(ask "Satori WebSocket 地址" "$SATORI_ENDPOINT") ;;
+    "Koishi 端口")
+      p=$(ask "Koishi 控制台端口" "$KOISHI_PORT")
+      if [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ]; then
+        KOISHI_PORT="$p"
+      else
+        warn "端口必须是 1-65535 的数字，保留原值 $KOISHI_PORT。"
+        changed=0
+      fi ;;
+    *"容器"*|*"健康检查"*)
+      # 容器类不重新问参数，下面统一 up -d + restart
+      ;;
+    "docker-compose.yml 解析失败"|"文件 "*|"插件配置 "*|"依赖 "*)
+      changed=0
+      warn "「$item」属于生成结果问题，不单独改参数；请重新运行脚本或看日志。" ;;
+    *)
+      changed=0
+      warn "「$item」没有对应的交互配置，跳过。" ;;
+  esac
+  [ "$changed" -eq 1 ] && return 0
+  return 1
+}
+
+repair_failed_items() {
+  local attempt=0 item changed
+  while [ "$VERIFY_FAIL" -gt 0 ] && [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt + 1))
+    title "第 ${attempt} 轮：逐项修复未通过的配置"
+    msg "失败项会一项一项重新询问；改完自动重写配置、重启容器并重新校验。"
+    changed=0
+    for item in "${VERIFY_FAIL_KEYS[@]}"; do
+      msg ""
+      msg "${C_BOLD}处理：${item}${C_RESET}"
+      if repair_one "$item"; then
+        changed=1
+      fi
+    done
+    if [ "$changed" -eq 0 ]; then
+      warn "没有可交互修复的项；停止自动修复，请按日志处理。"
+      break
+    fi
+    write_koishi_yml
+    write_dotenv
+    write_caddyfile
+    "${COMPOSE[@]}" up -d >/dev/null 2>&1 || warn "重新应用配置失败，请手动执行：cd \"$INSTALL_DIR\" && ${COMPOSE[*]} up -d"
+    "${COMPOSE[@]}" restart >/dev/null 2>&1 || true
+    verify_runtime
+  done
 }
 
 do_install() {
@@ -1656,6 +1740,9 @@ PY
   fi
 
   verify_runtime
+  if [ "$VERIFY_FAIL" -gt 0 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
+    repair_failed_items
+  fi
 
   msg ""
   msg "${C_BOLD}常用命令${C_RESET}"
